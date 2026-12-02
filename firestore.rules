@@ -1,0 +1,124 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// This security rules file assumes the following data structure for
+// the romantic 3D Advent Calendar web app (project: adviento-db530):
+//
+// Collection: advent
+// Document ID: state (single fixed document: /advent/state)
+// Fields:
+//   - openedDays: list<int> (required, max 24 unique integers, each in 1..24)
+//       Day numbers whose gift boxes have been opened.
+//   - redeemedDays: list<int> (required, max 24 unique integers, each in 1..24)
+//       Day numbers whose love coupons have been marked as redeemed.
+//   - updatedAt: timestamp (required, must equal request.time)
+//       Server timestamp recorded on every state write.
+//
+// Security Design Notes:
+//   - This personal gift app intentionally has NO login/authentication
+//     screen so the recipient can open the link directly on her phone.
+//   - Because access to /advent/state is intentionally unauthenticated,
+//     these rules enforce strict compensating controls:
+//       1. Default deny across all other collections, documents, and
+//          subcollections (match /{document=**}).
+//       2. Single-document scoping: only /advent/state is accessible.
+//       3. `get` only (no `list` queries on /advent or anywhere else).
+//       4. Strict schema validation on BOTH `create` and `update` via
+//          the Validator Function Pattern (`hasOnly`, `hasAll`, exact
+//          integer element types, value range 1..24, uniqueness,
+//          size <= 24, and `updatedAt == request.time`).
+//       5. `delete` explicitly denied to prevent accidental or malicious
+//          wiping of the state document.
+//       6. Zero PII stored in Firestore (only day integers and timestamp).
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    // Validate that all required fields exist on the resulting document
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    // Validate that the resulting document contains ONLY allowed fields
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    // Validate that a field is a list within the maximum allowed size
+    function isValidList(items, maxSize) {
+      return items is list && items.size() <= maxSize;
+    }
+
+    // Validate strict `int` type for up to 6 consecutive list indices
+    // (prevents float/double type juggling such as 1.0 passing numeric equality)
+    function areSixInts(items, start) {
+      return (items.size() <= start || items[start] is int) &&
+             (items.size() <= start + 1 || items[start + 1] is int) &&
+             (items.size() <= start + 2 || items[start + 2] is int) &&
+             (items.size() <= start + 3 || items[start + 3] is int) &&
+             (items.size() <= start + 4 || items[start + 4] is int) &&
+             (items.size() <= start + 5 || items[start + 5] is int);
+    }
+
+    // Validate a list of unique advent day integers in the range 1..24
+    function isValidDayList(days) {
+      return isValidList(days, 24) &&
+             days.hasOnly([
+               1, 2, 3, 4, 5, 6, 7, 8,
+               9, 10, 11, 12, 13, 14, 15, 16,
+               17, 18, 19, 20, 21, 22, 23, 24
+             ]) &&
+             days.toSet().size() == days.size() &&
+             areSixInts(days, 0) &&
+             areSixInts(days, 6) &&
+             areSixInts(days, 12) &&
+             areSixInts(days, 18);
+    }
+
+    // ===============================================================
+    // Domain Validators (MUST be called in BOTH create and update)
+    // ===============================================================
+
+    function isValidAdventState(data) {
+      return hasOnlyAllowedFields(['openedDays', 'redeemedDays', 'updatedAt']) &&
+             hasRequiredFields(['openedDays', 'redeemedDays', 'updatedAt']) &&
+             isValidDayList(data.openedDays) &&
+             isValidDayList(data.redeemedDays) &&
+             data.updatedAt is timestamp &&
+             data.updatedAt == request.time;
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // Single shared state document for the Advent Calendar gift app.
+    // Intentionally unauthenticated for frictionless mobile link access;
+    // protected by single-doc scoping, no-list, deny-delete, and strict
+    // schema/size/type/timestamp validation on every create and update.
+    match /advent/state {
+      allow get: if true;
+      allow list: if false;
+      allow create: if isValidAdventState(request.resource.data);
+      allow update: if isValidAdventState(request.resource.data);
+      allow delete: if false;
+    }
+
+    // ===============================================================
+    // Default Deny
+    // ===============================================================
+    // Deny all reads and writes to every other document and subcollection.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
